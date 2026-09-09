@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Collections.Generic;
 
 namespace ChromeUpdaterWPF
 {
@@ -56,6 +57,7 @@ namespace ChromeUpdaterWPF
             if (string.IsNullOrEmpty(downloadUrl)) return;
 
             OverlayPanel.Visibility = Visibility.Visible;
+            OverlayPanel.RowDefinitions[0].Height = new GridLength(190); // 🌟 动态将 UI 整体下移 70 像素
             lblOverlayStatus.Text = "正在通过极速 CDN 下载新版升级器...";
             progressBar.Value = 0; StartBlinking();
 
@@ -95,7 +97,7 @@ namespace ChromeUpdaterWPF
             lblStatus.Foreground = new SolidColorBrush(Color.FromRgb(52, 73, 94));
 
             string os = GetOsType(); int channelIndex = cmbChannel.SelectedIndex; bool is64 = rdo64.IsChecked == true;
-            string onlineVer = await Task.Run(() => FetchLatestVersion(os, channelIndex, is64));
+            var (onlineVer, _) = await Task.Run(() => FetchLatestVersionAndUrls(os, channelIndex, is64));
 
             if (string.IsNullOrEmpty(onlineVer)) { lblStatus.Text = $"本地Chrome版本为 {localVer} (云端检测失败)"; return; }
 
@@ -107,13 +109,13 @@ namespace ChromeUpdaterWPF
         {
             btnUpdate.IsEnabled = btnLaunch.IsEnabled = false;
             string os = GetOsType(); int channelIndex = cmbChannel.SelectedIndex; bool is64 = rdo64.IsChecked == true;
-            string onlineVer = await Task.Run(() => FetchLatestVersion(os, channelIndex, is64));
 
-            if (string.IsNullOrEmpty(onlineVer)) { MessageBox.Show("网络连接超时！"); btnUpdate.IsEnabled = btnLaunch.IsEnabled = true; return; }
+            var (onlineVer, downloadUrls) = await Task.Run(() => FetchLatestVersionAndUrls(os, channelIndex, is64));
+
+            if (string.IsNullOrEmpty(onlineVer) || downloadUrls.Count == 0) { MessageBox.Show("网络连接超时或无法获取下载节点！"); btnUpdate.IsEnabled = btnLaunch.IsEnabled = true; return; }
             string localVer = File.Exists(chromeExe) ? FileVersionInfo.GetVersionInfo(chromeExe).FileVersion : "";
             if (CompareVersions(localVer, onlineVer) >= 0) { MessageBox.Show("已经是最新版了亲。"); await CheckAndDisplayVersionAsync(); btnUpdate.IsEnabled = btnLaunch.IsEnabled = true; return; }
 
-            // 🌟 强杀运行中的 Chrome 以防解除占用失败
             Process[] runningChromes = Process.GetProcessesByName("chrome");
             if (runningChromes.Length > 0)
             {
@@ -124,18 +126,47 @@ namespace ChromeUpdaterWPF
                 else { btnUpdate.IsEnabled = btnLaunch.IsEnabled = true; return; }
             }
 
-            OverlayPanel.Visibility = Visibility.Visible; StartBlinking();
+            OverlayPanel.Visibility = Visibility.Visible;
+            OverlayPanel.RowDefinitions[0].Height = new GridLength(190); // 🌟 动态将 UI 整体下移 70 像素
+            StartBlinking();
+
             try
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; Directory.CreateDirectory(portableDir);
-                var (_, downloadUrl) = GetChromeDownloadInfo(os, onlineVer, is64, channelIndex);
                 string szPath = Path.Combine(portableDir, "7zr.exe");
                 if (!File.Exists(szPath)) await Download7zWithFallback(szPath);
 
                 string installerPath = Path.Combine(portableDir, "chrome_installer.exe");
-                lblOverlayStatus.Text = $"正在直连下载 Chrome {onlineVer}...";
 
-                using (var client = CreateSafeWebClient()) { client.DownloadProgressChanged += (s, ev) => { progressBar.Value = ev.ProgressPercentage; }; await client.DownloadFileTaskAsync(new Uri(downloadUrl), installerPath); progressBar.Value = 0; }
+                bool downloadSuccess = false;
+                int attempt = 1;
+
+                foreach (string url in downloadUrls)
+                {
+                    try
+                    {
+                        string nodeName = url.Contains("gvt1.com") || url.Contains("dl.l.google.com") ? "备用极速 CDN" : "官方直连";
+                        lblOverlayStatus.Text = $"正在通过 {nodeName} ({attempt}/{downloadUrls.Count}) 下载 Chrome {onlineVer}...\n(若卡住将自动切换)";
+                        progressBar.Value = 0;
+
+                        using (var client = CreateSafeWebClient())
+                        {
+                            client.DownloadProgressChanged += (s, ev) => { progressBar.Value = ev.ProgressPercentage; };
+                            await client.DownloadFileTaskAsync(new Uri(url), installerPath);
+                        }
+
+                        downloadSuccess = true;
+                        break;
+                    }
+                    catch
+                    {
+                        if (File.Exists(installerPath)) File.Delete(installerPath);
+                        attempt++;
+                        continue;
+                    }
+                }
+
+                if (!downloadSuccess) throw new Exception("所有加速节点均连接失败，请检查您的网络连接！");
 
                 lblOverlayStatus.Text = "正在执行双重静静解压缩...";
                 progressBar.IsIndeterminate = true; await Task.Run(() => PerformExtraction(szPath, installerPath)); progressBar.IsIndeterminate = false; progressBar.Value = 100;
@@ -180,47 +211,168 @@ namespace ChromeUpdaterWPF
             throw new Exception("7zr.exe 下载失败");
         }
 
-        private string FetchLatestVersion(string osType, int channelIndex, bool is64)
+        private bool CheckGoogleAccess()
         {
-            if (osType == "XP") return "49.0.2623.112"; if (osType == "7/8") return "109.0.5414.120";
-            string ap = is64 ? (channelIndex == 0 ? "x64-stable-statsdef_1" : channelIndex == 1 ? "x64-beta-statsdef_1" : channelIndex == 2 ? "x64-dev-statsdef_1" : "x64-canary-statsdef_1") : (channelIndex == 0 ? "stable-arch_x86-statsdef_1" : channelIndex == 1 ? "beta-arch_x86-statsdef_1" : channelIndex == 2 ? "dev-arch_x86-statsdef_1" : "canary-arch_x86-statsdef_1");
-            string appID = channelIndex == 3 ? "{4ea16ac7-fd5a-47c3-875b-dbf8a2000d21}" : "{8A69D345-D564-463C-AFF1-A69D9E530F96}"; string arch = is64 ? "x64" : "x86";
-
-            string xmlData = $@"<?xml version=""1.0"" encoding=""UTF-8""?><request protocol=""3.0"" updater=""Omaha"" updaterversion=""1.3.36.352"" shell_version=""1.3.36.352"" ismachine=""0"" sessionid=""{{00000000-0000-0000-0000-000000000000}}"" installsource=""ondemandcheckforupdate"" requestid=""{{00000000-0000-0000-0000-000000000000}}"" dedup=""cr""><os platform=""win"" version=""10.0"" sp="""" arch=""{arch}""/><app appid=""{appID}"" version=""0.0.0.0"" nextversion="""" ap=""{ap}"" lang=""zh-CN"" brand=""GGLS"" client="""" installage=""-1""><updatecheck/></app></request>";
             try
             {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; byte[] postBytes = System.Text.Encoding.UTF8.GetBytes(xmlData);
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://update.googleapis.com/service/update2"); req.Method = "POST"; req.ContentType = "application/x-www-form-urlencoded"; req.ContentLength = postBytes.Length; req.Timeout = 8000;
-                using (Stream reqStream = req.GetRequestStream()) { reqStream.Write(postBytes, 0, postBytes.Length); }
-                using (HttpWebResponse res = (HttpWebResponse)req.GetResponse()) using (StreamReader sr = new StreamReader(res.GetResponseStream())) { Match m = Regex.Match(sr.ReadToEnd(), @"<manifest\s+version=""([^""]+)"""); if (m.Success) return m.Groups[1].Value; }
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create("https://dl.google.com/generate_204");
+                request.Timeout = 2000;
+                request.Method = "HEAD";
+                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                {
+                    return true;
+                }
             }
-            catch { }
-            return "126.0.0.0";
+            catch { return false; }
         }
 
-        private (string Version, string Url) GetChromeDownloadInfo(string osType, string version, bool is64, int chIdx)
+        private (string Version, List<string> Urls) FetchLatestVersionAndUrls(string osType, int channelIndex, bool is64)
         {
-            if (osType == "XP") return ("49.0.2623.112", "https://dl.google.com/release2/h8vnfiy7pvn3lxy9ehfsaxlrnnukgff8jnghr1/49.0.2623.112_chrome_installer.exe");
-            if (osType == "7/8") return ("109.0.5414.120", is64 ? "https://dl.google.com/release2/chrome/czao2hrvpk5wgqrkz4kks5r734_109.0.5414.120/109.0.5414.120_chrome_installer.exe" : "https://dl.google.com/release2/chrome/acihtkcueyye3ymoj2afvv7ulzxa_109.0.5414.120/109.0.5414.120_chrome_installer.exe");
-            string ap = is64 ? (chIdx == 0 ? "x64-stable-statsdef_1" : chIdx == 1 ? "x64-beta-statsdef_1" : chIdx == 2 ? "x64-dev-statsdef_1" : "x64-canary-statsdef_1") : (chIdx == 0 ? "stable-arch_x86-statsdef_1" : chIdx == 1 ? "beta-arch_x86-statsdef_1" : chIdx == 2 ? "dev-arch_x86-statsdef_1" : "canary-arch_x86-statsdef_1");
-            string fName = chIdx == 3 ? (is64 ? "ChromeCanarySetup64.exe" : "ChromeCanarySetup.exe") : (is64 ? "ChromeStandaloneSetup64.exe" : "ChromeStandaloneSetup.exe");
-            string appID = chIdx == 3 ? "%7B4ea16ac7-fd5a-47c3-875b-dbf8a2000d21%7D" : "%7B8A69D345-D564-463C-AFF1-A69D9E530F96%7D";
-            return (version, $"https://dl.google.com/tag/s/appguid%3D{appID}%26iid%3D%7B00000000-0000-0000-0000-000000000000%7D%26lang%3Dzh-CN%26browser%3D4%26usagestats%3D0%26appname%3DGoogle%2520Chrome%26needsadmin%3Dprefers%26ap%3D{ap}%26installdataindex%3Dempty/update2/installers/{fName}");
+            var urls = new List<string>();
+            string version = "";
+
+            if (osType == "XP")
+            {
+                string rawUrl = "https://dl.google.com/release2/h8vnfiy7pvn3lxy9ehfsaxlrnnukgff8jnghr1/49.0.2623.112_chrome_installer.exe";
+                urls.Add(rawUrl.Replace("dl.google.com", "edgedl.me.gvt1.com/edgedl"));
+                urls.Add(rawUrl.Replace("dl.google.com", "redirector.gvt1.com/edgedl"));
+                urls.Add(rawUrl);
+                return ("49.0.2623.112", urls);
+            }
+            if (osType == "7/8")
+            {
+                version = "109.0.5414.120";
+                string rawUrl = is64 ? "https://dl.google.com/release2/chrome/czao2hrvpk5wgqrkz4kks5r734_109.0.5414.120/109.0.5414.120_chrome_installer.exe" : "https://dl.google.com/release2/chrome/acihtkcueyye3ymoj2afvv7ulzxa_109.0.5414.120/109.0.5414.120_chrome_installer.exe";
+                urls.Add(rawUrl.Replace("dl.google.com", "edgedl.me.gvt1.com/edgedl"));
+                urls.Add(rawUrl.Replace("dl.google.com", "redirector.gvt1.com/edgedl"));
+                urls.Add(rawUrl);
+                return (version, urls);
+            }
+
+            string ap = is64 ? (channelIndex == 0 ? "x64-stable-statsdef_1" : channelIndex == 1 ? "x64-beta-statsdef_1" : channelIndex == 2 ? "x64-dev-statsdef_1" : "x64-canary-statsdef_1") : (channelIndex == 0 ? "stable-arch_x86-statsdef_1" : channelIndex == 1 ? "beta-arch_x86-statsdef_1" : channelIndex == 2 ? "dev-arch_x86-statsdef_1" : "canary-arch_x86-statsdef_1");
+            string appID = channelIndex == 3 ? "{4ea16ac7-fd5a-47c3-875b-dbf8a2000d21}" : "{8A69D345-D564-463C-AFF1-A69D9E530F96}";
+            string arch = is64 ? "x64" : "x86";
+
+            string xmlData = $@"<?xml version=""1.0"" encoding=""UTF-8""?><request protocol=""3.0"" updater=""Omaha"" updaterversion=""1.3.36.352"" shell_version=""1.3.36.352"" ismachine=""0"" sessionid=""{{00000000-0000-0000-0000-000000000000}}"" installsource=""ondemandcheckforupdate"" requestid=""{{00000000-0000-0000-0000-000000000000}}"" dedup=""cr""><os platform=""win"" version=""10.0"" sp="""" arch=""{arch}""/><app appid=""{appID}"" version=""0.0.0.0"" nextversion="""" ap=""{ap}"" lang=""zh-CN"" brand=""GGLS"" client="""" installage=""-1""><updatecheck/></app></request>";
+
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                byte[] postBytes = System.Text.Encoding.UTF8.GetBytes(xmlData);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://update.googleapis.com/service/update2");
+                req.Method = "POST"; req.ContentType = "application/x-www-form-urlencoded"; req.ContentLength = postBytes.Length; req.Timeout = 8000;
+
+                using (Stream reqStream = req.GetRequestStream()) { reqStream.Write(postBytes, 0, postBytes.Length); }
+                using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(res.GetResponseStream()))
+                {
+                    string responseText = sr.ReadToEnd();
+                    Match mVer = Regex.Match(responseText, @"<manifest\s+version=""([^""]+)""");
+                    if (mVer.Success) version = mVer.Groups[1].Value;
+
+                    Match mUrl = Regex.Match(responseText, @"<url\s+codebase=""([^""]+)""");
+                    Match mPkg = Regex.Match(responseText, @"<package\s+[^>]*name=""([^""]+\.exe)""");
+
+                    if (mUrl.Success && mPkg.Success)
+                    {
+                        string directUrl = mUrl.Groups[1].Value + mPkg.Groups[1].Value;
+
+                        bool canAccessGoogle = CheckGoogleAccess();
+
+                        if (canAccessGoogle)
+                        {
+                            urls.Add(directUrl);
+                        }
+
+                        urls.Add(directUrl.Replace("dl.google.com", "edgedl.me.gvt1.com/edgedl").Replace("www.google.com/dl", "edgedl.me.gvt1.com/edgedl"));
+                        urls.Add(directUrl.Replace("dl.google.com", "redirector.gvt1.com/edgedl").Replace("www.google.com/dl", "redirector.gvt1.com/edgedl"));
+                        urls.Add(directUrl.Replace("dl.google.com", "dl.l.google.com").Replace("www.google.com/dl", "dl.l.google.com/dl"));
+
+                        if (!canAccessGoogle)
+                        {
+                            urls.Add(directUrl);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (urls.Count == 0 && !string.IsNullOrEmpty(version))
+            {
+                string fName = channelIndex == 3 ? (is64 ? "ChromeCanarySetup64.exe" : "ChromeCanarySetup.exe") : (is64 ? "ChromeStandaloneSetup64.exe" : "ChromeStandaloneSetup.exe");
+                string legacyUrl = $"https://dl.google.com/tag/s/appguid%3D{appID.Replace("{", "%7B").Replace("}", "%7D")}%26iid%3D%7B00000000-0000-0000-0000-000000000000%7D%26lang%3Dzh-CN%26browser%3D4%26usagestats%3D0%26appname%3DGoogle%2520Chrome%26needsadmin%3Dprefers%26ap%3D{ap}%26installdataindex%3Dempty/update2/installers/{fName}";
+                urls.Add(legacyUrl);
+            }
+
+            return (version, urls);
         }
 
         private string GetOsType() { try { using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")) { if (k != null && k.GetValue("CurrentMajorVersionNumber") != null && int.Parse(k.GetValue("CurrentMajorVersionNumber").ToString()) >= 10) return "10/11"; } } catch { } return Environment.OSVersion.Version.Major <= 5 ? "XP" : "7/8"; }
         private int CompareVersions(string vA, string vB) { try { return new Version(vA).CompareTo(new Version(vB)); } catch { return string.Compare(vA, vB, StringComparison.OrdinalIgnoreCase); } }
         private void RunProcess(string exe, string args) { Process p = new Process { StartInfo = { FileName = exe, Arguments = args, CreateNoWindow = true, UseShellExecute = false } }; p.Start(); p.WaitForExit(); }
 
+        // ================== 🌟 补齐被遗漏的快捷方式与注册表接管方法 ==================
         private bool ShortcutsExistOnDesktop() { string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); return File.Exists(Path.Combine(desktop, "Chrome 便携版.lnk")); }
-        private bool IsPortableChromeDefault() { try { string normalizedExe = GetNormalizedPath(chromeExe).ToLower().Replace("\\", "/"); using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")) { if (key != null && key.GetValue("ProgId") != null) { string progId = key.GetValue("ProgId").ToString(); using (var cmdKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey($@"Software\Classes\{progId}\shell\open\command") ?? Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($@"{progId}\shell\open\command")) { if (cmdKey != null && cmdKey.GetValue("") != null && cmdKey.GetValue("").ToString().ToLower().Replace("\\", "/").Contains(normalizedExe)) return true; } return false; } } using (var legacyKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\https\shell\open\command")) { if (legacyKey != null && legacyKey.GetValue("") != null && legacyKey.GetValue("").ToString().ToLower().Replace("\\", "/").Contains(normalizedExe)) return true; } } catch { } return false; }
+
+        private bool IsPortableChromeDefault()
+        {
+            try
+            {
+                string normalizedExe = GetNormalizedPath(chromeExe).ToLower().Replace("\\", "/");
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"))
+                {
+                    if (key != null && key.GetValue("ProgId") != null)
+                    {
+                        string progId = key.GetValue("ProgId").ToString();
+                        using (var cmdKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey($@"Software\Classes\{progId}\shell\open\command") ?? Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($@"{progId}\shell\open\command"))
+                        {
+                            if (cmdKey != null && cmdKey.GetValue("") != null && cmdKey.GetValue("").ToString().ToLower().Replace("\\", "/").Contains(normalizedExe)) return true;
+                        }
+                        return false;
+                    }
+                }
+                using (var legacyKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\https\shell\open\command"))
+                {
+                    if (legacyKey != null && legacyKey.GetValue("") != null && legacyKey.GetValue("").ToString().ToLower().Replace("\\", "/").Contains(normalizedExe)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
 
         private void ManageShortcuts()
         {
-            try { string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); string shortcutPortable = Path.Combine(desktop, "Chrome 便携版.lnk"); string shortcutNormal = Path.Combine(desktop, "Chrome 浏览器.lnk"); if (File.Exists(shortcutNormal)) { try { File.Delete(shortcutNormal); } catch { } } if (rdoShortcutYes.IsChecked == true) { Type t = Type.GetTypeFromProgID("WScript.Shell"); dynamic shell = Activator.CreateInstance(t); string exePath = GetNormalizedPath(chromeExe); string dataPath = GetNormalizedPath(userDataDir); dynamic sPortable = shell.CreateShortcut(shortcutPortable); sPortable.TargetPath = exePath; sPortable.Arguments = $"--user-data-dir=\"{dataPath}\""; sPortable.WorkingDirectory = Path.GetDirectoryName(exePath); sPortable.Save(); } else { if (File.Exists(shortcutPortable)) File.Delete(shortcutPortable); } } catch (Exception ex) { Console.WriteLine($"更新快捷方式失败: {ex.Message}"); }
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string shortcutPortable = Path.Combine(desktop, "Chrome 便携版.lnk");
+                string shortcutNormal = Path.Combine(desktop, "Chrome 浏览器.lnk");
+                if (File.Exists(shortcutNormal)) { try { File.Delete(shortcutNormal); } catch { } }
+                if (rdoShortcutYes.IsChecked == true)
+                {
+                    Type t = Type.GetTypeFromProgID("WScript.Shell");
+                    dynamic shell = Activator.CreateInstance(t);
+                    string exePath = GetNormalizedPath(chromeExe);
+                    string dataPath = GetNormalizedPath(userDataDir);
+                    dynamic sPortable = shell.CreateShortcut(shortcutPortable);
+                    sPortable.TargetPath = exePath;
+                    sPortable.Arguments = $"--user-data-dir=\"{dataPath}\"";
+                    sPortable.WorkingDirectory = Path.GetDirectoryName(exePath);
+                    sPortable.Save();
+                }
+                else { if (File.Exists(shortcutPortable)) File.Delete(shortcutPortable); }
+            }
+            catch (Exception ex) { Console.WriteLine($"更新快捷方式失败: {ex.Message}"); }
         }
 
-        public void RdoShortcut_Click(object sender, RoutedEventArgs e) { if (Directory.Exists(portableDir) && File.Exists(chromeExe)) { ManageShortcuts(); UpdateBorderStyles(true, IsPortableChromeDefault(), ShortcutsExistOnDesktop()); } }
+        public void RdoShortcut_Click(object sender, RoutedEventArgs e)
+        {
+            if (Directory.Exists(portableDir) && File.Exists(chromeExe))
+            {
+                ManageShortcuts();
+                UpdateBorderStyles(true, IsPortableChromeDefault(), ShortcutsExistOnDesktop());
+            }
+        }
 
         public async void RdoDefault_Click(object sender, RoutedEventArgs e)
         {
