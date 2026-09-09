@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -13,6 +14,40 @@ namespace ChromeUpdaterWPF
 {
     public partial class MainWindow
     {
+        // 🌟 核心支持：重写底层 WebClient，支持 7 秒连接超时与 12 秒读写超时
+        private class TimeoutWebClient : WebClient
+        {
+            public int ConnectTimeoutMs { get; set; } = 7000;
+            public int ReadWriteTimeoutMs { get; set; } = 12000;
+
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                var request = base.GetWebRequest(address);
+                if (request != null)
+                {
+                    request.Timeout = ConnectTimeoutMs;
+                    if (request is HttpWebRequest httpReq)
+                    {
+                        httpReq.ReadWriteTimeout = ReadWriteTimeoutMs;
+                    }
+                }
+                return request;
+            }
+        }
+
+        private WebClient CreateSafeWebClient(int connectTimeoutMs = 7000, int readWriteTimeoutMs = 12000)
+        {
+            TimeoutWebClient c = new TimeoutWebClient
+            {
+                ConnectTimeoutMs = connectTimeoutMs,
+                ReadWriteTimeoutMs = readWriteTimeoutMs,
+                Proxy = null
+            };
+            c.Headers[HttpRequestHeader.UserAgent] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+            c.Headers[HttpRequestHeader.Accept] = "*/*";
+            return c;
+        }
+
         private void CleanupOldUpdater()
         {
             try { string oldExe = Process.GetCurrentProcess().MainModule.FileName + ".old"; if (File.Exists(oldExe)) File.Delete(oldExe); } catch { }
@@ -27,7 +62,7 @@ namespace ChromeUpdaterWPF
                     $"https://raw.kkgithub.com/ZhangSir9901/Chrome_Portable_Updater/main/Release/update.json?t={DateTime.Now.Ticks}"
                 };
 
-                using (var client = CreateSafeWebClient())
+                using (var client = CreateSafeWebClient(5000, 8000))
                 {
                     string json = "";
                     foreach (string url in jsonUrls) { try { json = await client.DownloadStringTaskAsync(url); break; } catch { continue; } }
@@ -57,7 +92,7 @@ namespace ChromeUpdaterWPF
             if (string.IsNullOrEmpty(downloadUrl)) return;
 
             OverlayPanel.Visibility = Visibility.Visible;
-            OverlayPanel.RowDefinitions[0].Height = new GridLength(190); // 🌟 动态将 UI 整体下移 70 像素
+            OverlayPanel.RowDefinitions[0].Height = new GridLength(190);
             lblOverlayStatus.Text = "正在通过极速 CDN 下载新版升级器...";
             progressBar.Value = 0; StartBlinking();
 
@@ -65,7 +100,7 @@ namespace ChromeUpdaterWPF
             {
                 string currentExe = Process.GetCurrentProcess().MainModule.FileName;
                 string newExe = currentExe + ".new", oldExe = currentExe + ".old";
-                using (var client = CreateSafeWebClient())
+                using (var client = CreateSafeWebClient(10000, 20000))
                 {
                     client.DownloadProgressChanged += (s, ev) => { progressBar.Value = ev.ProgressPercentage; };
                     await client.DownloadFileTaskAsync(new Uri(downloadUrl + (downloadUrl.Contains("?") ? "&" : "?") + "t=" + DateTime.Now.Ticks), newExe);
@@ -127,7 +162,7 @@ namespace ChromeUpdaterWPF
             }
 
             OverlayPanel.Visibility = Visibility.Visible;
-            OverlayPanel.RowDefinitions[0].Height = new GridLength(190); // 🌟 动态将 UI 整体下移 70 像素
+            OverlayPanel.RowDefinitions[0].Height = new GridLength(190); // 整体下移 70 像素
             StartBlinking();
 
             try
@@ -141,32 +176,80 @@ namespace ChromeUpdaterWPF
                 bool downloadSuccess = false;
                 int attempt = 1;
 
+                // 🌟 主动熔断看门狗机制：7秒握手超时 + 12秒断流熔断
                 foreach (string url in downloadUrls)
                 {
                     try
                     {
                         string nodeName = url.Contains("gvt1.com") || url.Contains("dl.l.google.com") ? "备用极速 CDN" : "官方直连";
-                        lblOverlayStatus.Text = $"正在通过 {nodeName} ({attempt}/{downloadUrls.Count}) 下载 Chrome {onlineVer}...\n(若卡住将自动切换)";
+                        lblOverlayStatus.Text = $"正在通过 {nodeName} ({attempt}/{downloadUrls.Count}) 下载 Chrome {onlineVer}...\n(7秒未连通或12秒断流将自动切换)";
                         progressBar.Value = 0;
 
-                        using (var client = CreateSafeWebClient())
+                        using (var client = CreateSafeWebClient(7000, 12000))
+                        using (var cts = new CancellationTokenSource())
                         {
-                            client.DownloadProgressChanged += (s, ev) => { progressBar.Value = ev.ProgressPercentage; };
-                            await client.DownloadFileTaskAsync(new Uri(url), installerPath);
+                            bool hasReceivedBytes = false;
+                            DateTime lastHeartbeatTime = DateTime.UtcNow;
+
+                            client.DownloadProgressChanged += (s, ev) =>
+                            {
+                                hasReceivedBytes = true;
+                                lastHeartbeatTime = DateTime.UtcNow;
+                                progressBar.Value = ev.ProgressPercentage;
+                            };
+
+                            // 后台看门狗守护线程
+                            var watchdogTask = Task.Run(async () =>
+                            {
+                                DateTime connectionStartTime = DateTime.UtcNow;
+                                while (!cts.Token.IsCancellationRequested)
+                                {
+                                    try { await Task.Delay(400, cts.Token); } catch { break; }
+                                    if (cts.Token.IsCancellationRequested) break;
+
+                                    // 🌟 1. 连接握手超时判定：发起连接 7 秒内未收到任何字节数据
+                                    if (!hasReceivedBytes && (DateTime.UtcNow - connectionStartTime).TotalSeconds >= 7)
+                                    {
+                                        client.CancelAsync();
+                                        break;
+                                    }
+
+                                    // 🌟 2. 断流卡死监测判定：传输中连续 12 秒无新字节（速度跌零）
+                                    if (hasReceivedBytes && (DateTime.UtcNow - lastHeartbeatTime).TotalSeconds >= 12)
+                                    {
+                                        client.CancelAsync();
+                                        break;
+                                    }
+                                }
+                            }, cts.Token);
+
+                            try
+                            {
+                                await client.DownloadFileTaskAsync(new Uri(url), installerPath);
+                                // 验证文件完整性（必须大于 10MB 才算有效安装包）
+                                if (File.Exists(installerPath) && new FileInfo(installerPath).Length > 10 * 1024 * 1024)
+                                {
+                                    downloadSuccess = true;
+                                }
+                            }
+                            finally
+                            {
+                                cts.Cancel(); // 确保完成或异常时看门狗退出
+                            }
                         }
 
-                        downloadSuccess = true;
-                        break;
+                        if (downloadSuccess) break;
+                        else throw new Exception("文件大小异常，切换备用节点。");
                     }
                     catch
                     {
-                        if (File.Exists(installerPath)) File.Delete(installerPath);
+                        if (File.Exists(installerPath)) { try { File.Delete(installerPath); } catch { } }
                         attempt++;
                         continue;
                     }
                 }
 
-                if (!downloadSuccess) throw new Exception("所有加速节点均连接失败，请检查您的网络连接！");
+                if (!downloadSuccess) throw new Exception("所有官方直连与备用节点均连接失败，请检查网络！");
 
                 lblOverlayStatus.Text = "正在执行双重静静解压缩...";
                 progressBar.IsIndeterminate = true; await Task.Run(() => PerformExtraction(szPath, installerPath)); progressBar.IsIndeterminate = false; progressBar.Value = 100;
@@ -197,17 +280,10 @@ namespace ChromeUpdaterWPF
             if (Directory.Exists(temp1)) Directory.Delete(temp1, true); if (Directory.Exists(temp2)) Directory.Delete(temp2, true); if (Directory.Exists(temp3)) Directory.Delete(temp3, true); if (Directory.Exists(temp4)) Directory.Delete(temp4, true); if (File.Exists(installerPath)) File.Delete(installerPath);
         }
 
-        private WebClient CreateSafeWebClient()
-        {
-            WebClient c = new WebClient { Proxy = null };
-            c.Headers[HttpRequestHeader.UserAgent] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-            c.Headers[HttpRequestHeader.Accept] = "*/*"; return c;
-        }
-
         private async Task Download7zWithFallback(string savePath)
         {
             string[] urls = { "https://gitee.com/zhoupan/AI-OCR/raw/master/7zr.exe", "https://www.7-zip.org/a/7zr.exe", "https://cytranet-dal.dl.sourceforge.net/project/sevenzip/7-Zip/25.01/7zr.exe" };
-            foreach (string u in urls) { try { using (var c = CreateSafeWebClient()) { await c.DownloadFileTaskAsync(new Uri(u), savePath); return; } } catch { } }
+            foreach (string u in urls) { try { using (var c = CreateSafeWebClient(5000, 10000)) { await c.DownloadFileTaskAsync(new Uri(u), savePath); return; } } catch { } }
             throw new Exception("7zr.exe 下载失败");
         }
 
@@ -260,7 +336,7 @@ namespace ChromeUpdaterWPF
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                 byte[] postBytes = System.Text.Encoding.UTF8.GetBytes(xmlData);
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://update.googleapis.com/service/update2");
-                req.Method = "POST"; req.ContentType = "application/x-www-form-urlencoded"; req.ContentLength = postBytes.Length; req.Timeout = 8000;
+                req.Method = "POST"; req.ContentType = "application/x-www-form-urlencoded"; req.ContentLength = postBytes.Length; req.Timeout = 6000;
 
                 using (Stream reqStream = req.GetRequestStream()) { reqStream.Write(postBytes, 0, postBytes.Length); }
                 using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
@@ -276,7 +352,6 @@ namespace ChromeUpdaterWPF
                     if (mUrl.Success && mPkg.Success)
                     {
                         string directUrl = mUrl.Groups[1].Value + mPkg.Groups[1].Value;
-
                         bool canAccessGoogle = CheckGoogleAccess();
 
                         if (canAccessGoogle)
@@ -311,7 +386,6 @@ namespace ChromeUpdaterWPF
         private int CompareVersions(string vA, string vB) { try { return new Version(vA).CompareTo(new Version(vB)); } catch { return string.Compare(vA, vB, StringComparison.OrdinalIgnoreCase); } }
         private void RunProcess(string exe, string args) { Process p = new Process { StartInfo = { FileName = exe, Arguments = args, CreateNoWindow = true, UseShellExecute = false } }; p.Start(); p.WaitForExit(); }
 
-        // ================== 🌟 补齐被遗漏的快捷方式与注册表接管方法 ==================
         private bool ShortcutsExistOnDesktop() { string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); return File.Exists(Path.Combine(desktop, "Chrome 便携版.lnk")); }
 
         private bool IsPortableChromeDefault()
